@@ -457,6 +457,84 @@ MASSGEN_QUESTIONARY_STYLE = Style(
 )
 
 
+def _run_cloud_job(args: argparse.Namespace, config: dict[str, Any], config_path_label: str | None) -> None:
+    """Launch a MassGen run in Modal cloud and materialize results locally."""
+    if not args.question:
+        raise ConfigurationError("--cloud requires a question argument")
+
+    import uuid
+
+    import yaml
+
+    from .cloud.cloud_job import CloudJobRequest
+    from .cloud.modal_launcher import ModalCloudJobLauncher
+    from .cloud.utils import process_context_paths
+
+    config_copy = copy.deepcopy(config)
+
+    cloud_job_id = uuid.uuid4().hex[:8]
+
+    # Package context path files and rewrite config paths for remote
+    orchestrator_cfg = config_copy.get("orchestrator", {})
+    context_paths = orchestrator_cfg.get("context_paths", [])
+    if context_paths:
+        rewritten_paths = process_context_paths(context_paths, cloud_job_id=cloud_job_id)
+        if rewritten_paths:
+            orchestrator_cfg["context_paths"] = rewritten_paths
+            config_copy["orchestrator"] = orchestrator_cfg
+
+    agents_list = config_copy.get("agents", [])
+
+    for agent_cfg in agents_list:
+        if isinstance(agent_cfg, dict):
+            backend_cfg = agent_cfg.get("backend", {})
+            agent_context_paths = backend_cfg.get("context_paths", [])
+            if agent_context_paths:
+                rewritten_paths = process_context_paths(agent_context_paths, cloud_job_id=cloud_job_id)
+                if rewritten_paths:
+                    backend_cfg["context_paths"] = rewritten_paths
+                    agent_cfg["backend"] = backend_cfg
+
+    # Cloud validation compatibility for PyPI version
+    # The PyPI version of massgen on Modal fails if display_type is "silent".
+    # Since modal_app.py passes `--automation`, it will be re-set to "silent"
+    # internally *after* validation in the cloud. We remove it here just for validation.
+    if "ui" in config_copy and config_copy["ui"].get("display_type") == "silent":
+        config_copy.pop("ui", None)
+
+    launcher = ModalCloudJobLauncher()
+    request = CloudJobRequest(
+        prompt=args.question,
+        config_yaml=yaml.safe_dump(config_copy, sort_keys=False),
+        timeout_seconds=args.cloud_timeout,
+        cloud_job_id=cloud_job_id,
+    )
+    result = launcher.launch(request)
+
+    final_answer = result.final_answer
+    output_path: Path | None = None
+    if args.output_file:
+        output_path = Path(args.output_file)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(final_answer, encoding="utf-8")
+    else:
+        output_path = result.artifacts_dir / "final_answer.txt"
+        output_path.write_text(final_answer, encoding="utf-8")
+
+    # Always print location in automation mode for machine parsing.
+    if args.automation:
+        _automation_print(f"OUTPUT_FILE: {output_path.resolve()}")
+        _automation_print(f"CLOUD_ARTIFACTS_DIR: {result.artifacts_dir.resolve()}")
+        if result.local_log_dir:
+            _automation_print(f"LOG_DIR: {result.local_log_dir.resolve()}")
+        if result.local_events_path:
+            _automation_print(f"EVENTS_FILE: {result.local_events_path.resolve()}")
+        if config_path_label:
+            _automation_print(f"CLOUD_CONFIG_SOURCE: {config_path_label}")
+    else:
+        print(final_answer)
+
+
 def _build_coordination_ui(ui_config: dict[str, Any]) -> CoordinationUI:
     """Create a CoordinationUI with display_kwargs passthrough (incl. theme)."""
     display_kwargs = dict(ui_config.get("display_kwargs", {}) or {})
@@ -9092,9 +9170,6 @@ async def main(args):
         # Validate that all context paths exist before proceeding
         validate_context_paths(config)
 
-        # Relocate all filesystem paths to .massgen/ directory
-        relocate_filesystem_paths(config)
-
         # Generate unique instance ID for parallel execution safety
         # This prevents Docker container naming conflicts when running multiple instances
         import uuid
@@ -9430,6 +9505,21 @@ async def main(args):
             logger.info(
                 f"[Spec Mode] Prepended spec creation instructions " f"(target_chunks={plan_target_chunks}, broadcast={broadcast_mode})",
             )
+
+        # Cloud execution path (Modal MVP)
+        if getattr(args, "cloud", False):
+            if not args.automation:
+                logger.info("Cloud mode requires automation output; enabling --automation")
+                args.automation = True
+            _run_cloud_job(
+                args=args,
+                config=config,
+                config_path_label=str(resolved_path) if resolved_path else None,
+            )
+            return
+
+        # Relocate all filesystem paths to .massgen/ directory
+        relocate_filesystem_paths(config)
 
         # For interactive mode without initial question, defer agent creation until first prompt
         # This allows @path references in the first prompt to be included in Docker mounts
@@ -9853,6 +9943,12 @@ async def main(args):
         _save_prompt_metadata_failure_fallback("timeout_error", failure_error=e)
         sys.exit(EXIT_TIMEOUT)
     except Exception as e:
+        # Keep cloud-specific timeout mapping distinct from generic execution failures.
+        from .cloud.modal_launcher import CloudJobError
+
+        if isinstance(e, CloudJobError) and "timeout" in str(e).lower():
+            print(f"❌ Timeout error: {e}", flush=True)
+            sys.exit(EXIT_TIMEOUT)
         print(f"❌ Error: {e}", flush=True)
         _save_prompt_metadata_failure_fallback("execution_error", failure_error=e)
         sys.exit(EXIT_EXECUTION_ERROR)
@@ -10328,6 +10424,17 @@ Environment Variables:
         "REQUIRED for LLM agents and background execution. Automatically isolates workspaces for parallel runs.",
     )
     parser.add_argument(
+        "--cloud",
+        action="store_true",
+        help="Run the job in Modal cloud (MVP: single-agent automation).",
+    )
+    parser.add_argument(
+        "--cloud-timeout",
+        type=int,
+        default=3600,
+        help="Cloud job timeout in seconds (default: 3600).",
+    )
+    parser.add_argument(
         "--stream-events",
         action="store_true",
         help="Stream events to stdout as JSON lines. Used by parent processes (e.g., TUI subagent modal) " "to receive real-time updates. Implies --automation.",
@@ -10583,6 +10690,9 @@ Environment Variables:
         sys.exit(2)
     if args.plan_chunks is not None and args.plan_chunks <= 0:
         print("❌ --plan-chunks must be a positive integer")
+        sys.exit(2)
+    if args.cloud_timeout <= 0:
+        print("❌ --cloud-timeout must be a positive integer")
         sys.exit(2)
 
     # Validate mode flag combinations
